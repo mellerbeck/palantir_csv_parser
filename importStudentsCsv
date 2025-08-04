@@ -1,0 +1,96 @@
+import { Edits, OntologyEditFunction, Filters, Function, Attachment } from "@foundry/functions-api";
+import { Objects, Students } from "@foundry/ontology-api";
+// @ts-ignore
+import * as Papa from "papaparse";
+
+export class Csvparser {
+
+    @Function()
+    public exportTemplateStudentCsv(): string {
+        const numBlankRows = 2;
+        const headers = [
+            'Student Name',
+            'Gender',
+            'Class Level',
+            'Home State',
+            'Major',
+            'Extracurricular Activity'
+        ];
+        const csvHeaders = headers.join(',');
+        const blankRow = Array(headers.length).fill('').join(',');
+        const blankRows = Array(numBlankRows).fill(blankRow).join('\n');
+        return `${csvHeaders}\n${blankRows}\n`;
+    }
+
+    private async createDictFromStudentCSV(csvBlob: Blob): Promise<Map<string, Map<string, string>>> {
+        const text = await csvBlob.text();
+        const parseResult = Papa.parse<Record<string, string>>(text, { header: true, skipEmptyLines: true });
+
+        if (parseResult.errors.length > 0) {
+            const errors = parseResult.errors.map((e: Papa.ParseError) => e.message).join(', ');
+            throw new Error(`Errors parsing file: ${errors}`);
+        }
+
+        const result = new Map<string, Map<string, string>>();
+        const missingNames: number[] = [];
+
+        parseResult.data.forEach((row: Record<string, string>, rowIndex: number) => {
+            const name = row['Student Name']?.trim();
+            if (!name) {
+                missingNames.push(rowIndex + 2);
+                return;
+            }
+
+            const innerMap = new Map<string, string>();
+            innerMap.set('Gender', row['Gender']?.trim() || '');
+            innerMap.set('Class Level', row['Class Level']?.trim() || '');
+            innerMap.set('Home State', row['Home State']?.trim() || '');
+            innerMap.set('Major', row['Major']?.trim() || '');
+            innerMap.set('Extracurricular Activity', row['Extracurricular Activity']?.trim() || '');
+
+            result.set(name, innerMap);
+        });
+
+        if (missingNames.length > 0) {
+            throw new Error(`Missing Student Name in row(s): ${missingNames.join(', ')}`);
+        }
+
+        return result;
+    }
+
+    @Edits(Students)
+    @OntologyEditFunction()
+    public async importStudentsCsv(attachment: Attachment): Promise<void> {
+        const blob = await attachment.readAsync();
+        const studentMap = await this.createDictFromStudentCSV(blob);
+        const names = Array.from(studentMap.keys());
+
+        const existingStudents = await Objects.search().students()
+            .filter(x => x.name.exactMatch(...names))
+            .allAsync();
+
+        const existingMap = new Map(existingStudents.map(s => [s.name!, s]));
+        let createdCount = 0;
+        let updatedCount = 0;
+
+        for (const [name, details] of studentMap.entries()) {
+            let student = existingMap.get(name);
+
+            if (!student) {
+                student = Objects.create().students(name); // name set only at creation
+                createdCount++;
+            } else {
+                updatedCount++;
+            }
+
+            // Do NOT set student.name (read-only)
+            student.gender = details.get('Gender') || '';
+            student.classLevel = details.get('Class Level') || '';
+            student.homeState = details.get('Home State') || '';
+            student.major = details.get('Major') || '';
+            student.extracurricular = details.get('Extracurricular Activity') || '';
+        }
+
+        console.log(`Import complete. Created: ${createdCount}, Updated: ${updatedCount}`);
+    }
+}
